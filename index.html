@@ -6,11 +6,15 @@
             brushes (hue, vivid), colour adjustments and gradient maps,
             mirrors and kaleidoscopes, layers with blend modes, RGB channel
             layers, a Random mix button, undo/redo and full-resolution saving.
-  Version:  1.1 · 2026-12-05
+  Version:  1.3 · 2026-12-05
   Edit:     Tool names, hints, default brush settings, gradient presets,
             mirror modes, blend modes and limits are in the CONTENT section at
-            the top of the script. Brush maths is in "logic"; the look is in
-            the <style> block (colours in :root).
+            the top of the first script. Brush maths is in the "engine" script;
+            the look is in the <style> block (colours in :root).
+  Saving:   You edit a smaller copy of the photo. A background worker (the
+            "bgWorker" script) repeats every edit on a full-size copy as you go,
+            so saving only puts the layers together. If the browser cannot run
+            it, or it runs out of memory, saving repeats all the edits instead.
   Files:    index.html, manifest.json, sw.js, icon-192.png, icon-512.png,
             icon-maskable-512.png (upload all six to the repository).
   Privacy:  Photos never leave the device. Only tool settings are stored
@@ -209,7 +213,8 @@ const CONTENT = {
 
   // maxLayers: layers at once. undoSteps/undoMB: how far back Undo goes.
   // maxExportMP: biggest saved image in megapixels. exportMB: memory budget for saving.
-  limits: {maxLayers:8, undoSteps:20, undoMB:200, maxExportMP:12, exportMB:400},
+  // bgMB: memory for the full-size copy kept up to date in the background (layers and its undo).
+  limits: {maxLayers:8, undoSteps:20, undoMB:200, maxExportMP:12, exportMB:400, bgMB:300},
 
   // Tools.  kind: 'drag' works as you move your finger, 'hold' keeps working
   // while you hold still, 'move' moves the whole layer.
@@ -304,19 +309,28 @@ const S = {
   active:1, tool:'warp', set:{}, quality:CONTENT.defaultQuality,
   fmt:'jpeg', expSize:'full',
   view:{x:0,y:0,z:1,fit:1},
-  log:[],              // every applied group of operations (used to rebuild at full size)
+  log:[],              // every applied group of operations (used to rebuild at full size); group.ms = time it took here
   hist:[],             // undo entries for the most recent groups
   fut:[],              // redo groups
   nextId:2, rev:0,
   kAng:315, sheet:null, preview:null, adj:null, magSrc:null, pickSrc:false, pendingQ:null,
-  expCache:null
+  expCache:null,
+  bg:null              // the background full-size copy: {worker, w, h, seq, pending, jobs}
 };
 
+</script>
+
+<!-- The image engine: brushes, whole-layer operations and the edit log. It never touches the page,
+     so the background worker (next script) runs the same code on its full-size copy. -->
+<script id="engine">
 /* ================= logic: helpers ================= */
 const clamp = (v,a,b) => v<a ? a : v>b ? b : v;
 const r2 = v => Math.round(v*100)/100;
 const toolById = id => CONTENT.tools.find(t => t.id === id);
-function mkCanvas(w,h){ const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+function mkCanvas(w,h){
+  if (typeof document === 'undefined') return new OffscreenCanvas(w, h);   // in the worker
+  const c = document.createElement('canvas'); c.width = w; c.height = h; return c;
+}
 function bitmapData(bmp, w, h){
   const c = mkCanvas(w,h), x = c.getContext('2d', {willReadFrequently:true});
   x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
@@ -391,43 +405,81 @@ function dabBox(doc, cx, cy, r){
   return [Math.max(0, Math.floor(cx-r)), Math.max(0, Math.floor(cy-r)), Math.min(doc.w-1, Math.ceil(cx+r)), Math.min(doc.h-1, Math.ceil(cy+r))];
 }
 
+/* ---- radial tables ----
+   Every brush depends on t = distance from the centre / radius. Instead of working out
+   sqrt, pow, sin and cos for every pixel of every dab (very slow when saving at full size),
+   each dab fills small tables over t once, about one entry per pixel of radius,
+   and the pixel loops read them with linear interpolation. */
+let LN = 0, LF = new Float32Array(0), LA = new Float32Array(0), LB = new Float32Array(0);
+function radial(r, hard){
+  const n = Math.max(16, Math.min(4096, Math.ceil(r)));
+  if (LF.length < n+2){ LF = new Float32Array(n+2); LA = new Float32Array(n+2); LB = new Float32Array(n+2); }
+  for (let i=0; i<=n; i++) LF[i] = fall(i/n, hard);
+  LF[n+1] = 0; LN = n; return n;
+}
+const lerp = (T, i, u) => T[i] + (T[i+1]-T[i])*u;
+
 /* ---- brushes ---- */
-let SX = 0, SY = 0;
-// Displacement dab: fn sets SX,SY (where to sample from) for each pixel.
-function dabMap(doc, L, cx, cy, r, hard, margin, fn){
+// Displacement dab. A pixel at offset (dx,dy) from the centre takes its colour from
+//   (cx + dx*A - dy*B + tx*F,  cy + dx*B + dy*A + ty*F)
+// where A, B and the falloff F come from the radial tables (A = 1, B = 0, tx = ty = 0: no change).
+function dispDab(doc, L, cx, cy, r, margin, tx, ty){
   const [x0,y0,x1,y1] = dabBox(doc, cx, cy, r); if (x0>x1 || y0>y1) return;
   const m = Math.ceil(margin) + 2;
   const g = grab(doc, L, Math.max(0,x0-m), Math.max(0,y0-m), Math.min(doc.w-1,x1+m), Math.min(doc.h-1,y1+m));
-  const d = L.data, w = doc.w, r2_ = r*r;
+  const d = L.data, w = doc.w, rr = r*r, s = LN/r, ox = cx-g.x0, oy = cy-g.y0;
   for (let y=y0; y<=y1; y++){
-    const dy = y-cy;
+    const dy = y-cy, row = y*w;
     for (let x=x0; x<=x1; x++){
-      const dx = x-cx, q = dx*dx+dy*dy; if (q >= r2_) continue;
-      const f = fall(Math.sqrt(q)/r, hard); if (f <= 0) continue;
-      fn(x, y, dx, dy, f);
-      samp(g.buf, g.bw, g.bh, SX-g.x0, SY-g.y0, d, (y*w+x)*4);
+      const dx = x-cx, q = dx*dx+dy*dy; if (q >= rr) continue;
+      const p = Math.sqrt(q)*s, i = p|0, u = p-i;
+      const A = lerp(LA, i, u), B = lerp(LB, i, u), F = lerp(LF, i, u);
+      samp(g.buf, g.bw, g.bh, ox + dx*A - dy*B + tx*F, oy + dx*B + dy*A + ty*F, d, (row+x)*4);
     }
   }
   markDirty(doc, L, x0, y0, x1, y1);
 }
+const SO = new Int32Array(10), SW = new Float32Array(40);
 function stretchDab(doc, L, st, cx, cy, mx, my){
-  const len = Math.hypot(mx,my); if (len < 1e-3) return;
-  const ux = mx/len, uy = my/len, r = st.r, Ls = r*(0.25+0.9*st.s), n = 10;
+  const len = Math.sqrt(mx*mx+my*my); if (len < 1e-3) return;
+  const r = st.r, Ls = r*(0.25+0.9*st.s), n = 10, sx = -mx/len*Ls/(n-1), sy = -my/len*Ls/(n-1);
   const [x0,y0,x1,y1] = dabBox(doc, cx, cy, r); if (x0>x1 || y0>y1) return;
   const m = Math.ceil(Ls)+2;
   const g = grab(doc, L, Math.max(0,x0-m), Math.max(0,y0-m), Math.min(doc.w-1,x1+m), Math.min(doc.h-1,y1+m));
-  const d = L.data, w = doc.w, rr = r*r, acc = new Float32Array(4);
+  const buf = g.buf, bw = g.bw, bh = g.bh, d = L.data, w = doc.w, rr = r*r, N = radial(r, st.hard), sc = N/r;
+  // Every pixel samples the same n offsets, so the bilinear weights are the same for all of them:
+  // work them out once (SO = index offset, SW = 4 weights per sample).
+  const BW4 = bw*4;
+  let ex0 = 0, ex1 = 0, ey0 = 0, ey1 = 0;
+  for (let k=0; k<n; k++){
+    const ox = k*sx, oy = k*sy, ix = Math.floor(ox), iy = Math.floor(oy), fx = ox-ix, fy = oy-iy;
+    SO[k] = iy*BW4 + ix*4;
+    SW[k*4] = (1-fx)*(1-fy); SW[k*4+1] = fx*(1-fy); SW[k*4+2] = (1-fx)*fy; SW[k*4+3] = fx*fy;
+    if (ix < ex0) ex0 = ix; if (ix+1 > ex1) ex1 = ix+1; if (iy < ey0) ey0 = iy; if (iy+1 > ey1) ey1 = iy+1;
+  }
   for (let y=y0; y<=y1; y++) for (let x=x0; x<=x1; x++){
     const dx = x-cx, dy = y-cy, q = dx*dx+dy*dy; if (q >= rr) continue;
-    const f = fall(Math.sqrt(q)/r, st.hard); if (f <= 0) continue;
-    acc[0]=acc[1]=acc[2]=acc[3]=0;
-    for (let i=0; i<n; i++){
-      const t = Ls*i/(n-1);
-      samp(g.buf, g.bw, g.bh, x-ux*t-g.x0, y-uy*t-g.y0, TMP, 0);
-      acc[0]+=TMP[0]; acc[1]+=TMP[1]; acc[2]+=TMP[2]; acc[3]+=TMP[3];
+    const p = Math.sqrt(q)*sc, i = p|0, f = lerp(LF, i, p-i); if (f <= 0) continue;
+    let a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    const bx = x-g.x0, by = y-g.y0;
+    if (bx+ex0 >= 0 && bx+ex1 < bw && by+ey0 >= 0 && by+ey1 < bh){ // all samples inside: fast path
+      const base = by*BW4 + bx*4;
+      for (let k=0; k<n; k++){
+        const A = base + SO[k], C = A + BW4, w0 = SW[k*4], w1 = SW[k*4+1], w2 = SW[k*4+2], w3 = SW[k*4+3];
+        a0 += buf[A]*w0   + buf[A+4]*w1 + buf[C]*w2   + buf[C+4]*w3;
+        a1 += buf[A+1]*w0 + buf[A+5]*w1 + buf[C+1]*w2 + buf[C+5]*w3;
+        a2 += buf[A+2]*w0 + buf[A+6]*w1 + buf[C+2]*w2 + buf[C+6]*w3;
+        a3 += buf[A+3]*w0 + buf[A+7]*w1 + buf[C+3]*w2 + buf[C+7]*w3;
+      }
+    } else { // near the photo's edge: clamp each sample
+      for (let k=0, px=bx, py=by; k<n; k++, px += sx, py += sy){
+        samp(buf, bw, bh, px, py, TMP, 0);
+        a0 += TMP[0]; a1 += TMP[1]; a2 += TMP[2]; a3 += TMP[3];
+      }
     }
-    const o = (y*w+x)*4, a = f*0.55;
-    for (let k=0; k<4; k++) d[o+k] = d[o+k] + (acc[k]/n - d[o+k])*a;
+    const o = (y*w+x)*4, a = f*0.55/n, b = f*0.55;
+    d[o]   += a0*a - d[o]*b;   d[o+1] += a1*a - d[o+1]*b;
+    d[o+2] += a2*a - d[o+2]*b; d[o+3] += a3*a - d[o+3]*b;
   }
   markDirty(doc, L, x0, y0, x1, y1);
 }
@@ -440,11 +492,11 @@ function smearDab(doc, L, st, x, y){
       for (let k=0; k<4; k++) st.buf[bi+k] = d[o+k];
     }
   }
-  const B = st.buf, a0 = 0.3+0.65*st.s, pick = 0.04+0.25*(1-st.s), rr = st.r*st.r;
+  const B = st.buf, a0 = 0.3+0.65*st.s, pick = 0.04+0.25*(1-st.s), rr = st.r*st.r, N = radial(st.r, st.hard), sc = N/st.r;
   const [x0,y0,x1,y1] = dabBox(doc, cx, cy, R); if (x0>x1 || y0>y1) return;
   for (let py=y0; py<=y1; py++) for (let px=x0; px<=x1; px++){
     const ox = px-cx, oy = py-cy, q = ox*ox+oy*oy; if (q >= rr) continue;
-    const f = fall(Math.sqrt(q)/st.r, st.hard); if (f <= 0) continue;
+    const t = Math.sqrt(q)*sc, i = t|0, f = lerp(LF, i, t-i); if (f <= 0) continue;
     const o = (py*w+px)*4, bi = ((oy+R)*D+(ox+R))*4, a = a0*f, p = pick*f;
     for (let k=0; k<4; k++){ const lv = d[o+k], bv = B[bi+k]; d[o+k] = lv + (bv-lv)*a; B[bi+k] = bv + (lv-bv)*p; }
   }
@@ -453,9 +505,10 @@ function smearDab(doc, L, st, x, y){
 function lensDab(doc, L, st, cx, cy){
   const z = 1 + 3.5*st.s, [ax,ay] = st.A, [px0,py0] = st.P0, w = doc.w, h = doc.h, d = L.data, r = st.r, rr = r*r;
   const [x0,y0,x1,y1] = dabBox(doc, cx, cy, r); if (x0>x1 || y0>y1) return;
+  const N = radial(r, st.hard), sc = N/r;
   for (let y=y0; y<=y1; y++) for (let x=x0; x<=x1; x++){
     const dx = x-cx, dy = y-cy, q = dx*dx+dy*dy; if (q >= rr) continue;
-    const f = fall(Math.sqrt(q)/r, st.hard); if (f <= 0) continue;
+    const p = Math.sqrt(q)*sc, i = p|0, f = lerp(LF, i, p-i); if (f <= 0) continue;
     samp(st.snap, w, h, ax+(x-px0)/z, ay+(y-py0)/z, TMP, 0);
     const o = (y*w+x)*4;
     for (let k=0; k<4; k++) d[o+k] = d[o+k] + (TMP[k]-d[o+k])*f;
@@ -466,12 +519,19 @@ function colourDab(doc, L, st, cx, cy){
   const r = st.r, rr = r*r, d = L.data, w = doc.w, dir = st.opt ? -1 : 1;
   const [x0,y0,x1,y1] = dabBox(doc, cx, cy, r); if (x0>x1 || y0>y1) return;
   const hue = st.brush === 'hue', base = hue ? dir*st.s*5*Math.PI/180 : dir*st.s*0.07;
+  const N = radial(r, st.hard), sc = N/r;
+  // Hue: the rotation angle is base*falloff, so keep its cos and sin in the tables.
+  if (hue) for (let i=0; i<=N+1; i++){ const a = base*LF[i]; LA[i] = Math.cos(a); LB[i] = Math.sin(a); }
   for (let y=y0; y<=y1; y++) for (let x=x0; x<=x1; x++){
     const dx = x-cx, dy = y-cy, q = dx*dx+dy*dy; if (q >= rr) continue;
-    const f = fall(Math.sqrt(q)/r, st.hard); if (f <= 0) continue;
+    const p = Math.sqrt(q)*sc, i = p|0, u = p-i, f = lerp(LF, i, u); if (f <= 0) continue;
     const o = (y*w+x)*4, R = d[o], G = d[o+1], B = d[o+2];
-    if (hue){ const m = hueMatrix(base*f); d[o] = m[0]*R+m[1]*G+m[2]*B; d[o+1] = m[3]*R+m[4]*G+m[5]*B; d[o+2] = m[6]*R+m[7]*G+m[8]*B; }
-    else { const l = .2126*R+.7152*G+.0722*B, k = 1+base*f; d[o] = l+(R-l)*k; d[o+1] = l+(G-l)*k; d[o+2] = l+(B-l)*k; }
+    if (hue){ // hueMatrix(a) written out with c = cos a, s = sin a
+      const c = lerp(LA, i, u), s = lerp(LB, i, u);
+      d[o]   = (.213+c*.787-s*.213)*R + (.715-c*.715-s*.715)*G + (.072-c*.072+s*.928)*B;
+      d[o+1] = (.213-c*.213+s*.143)*R + (.715+c*.285+s*.140)*G + (.072-c*.072-s*.283)*B;
+      d[o+2] = (.213-c*.213-s*.787)*R + (.715-c*.715+s*.715)*G + (.072+c*.928+s*.072)*B;
+    } else { const l = .2126*R+.7152*G+.0722*B, k = 1+base*f; d[o] = l+(R-l)*k; d[o+1] = l+(G-l)*k; d[o+2] = l+(B-l)*k; }
   }
   markDirty(doc, L, x0, y0, x1, y1);
 }
@@ -488,19 +548,26 @@ function strokeCtx(doc, L, op, k){
 }
 // One dab of a stroke. x,y = centre; mx,my = finger movement since the last dab.
 function dab(doc, L, st, x, y, mx, my){
-  const r = st.r, s = st.s;
-  switch (st.brush){
-    case 'warp': { const ax = mx*s*1.15, ay = my*s*1.15;
-      dabMap(doc, L, x, y, r, st.hard, Math.hypot(ax,ay), (px,py,dx,dy,f) => { SX = px-ax*f; SY = py-ay*f; }); break; }
-    case 'twirl': { // the angle fades from the centre to the edge, so the image spirals instead of turning as a disc
+  const r = st.r, s = st.s, b = st.brush;
+  if (b === 'warp' || b === 'twirl' || b === 'bulge' || b === 'ripple'){
+    const n = radial(r, st.hard);
+    let margin = 2, tx = 0, ty = 0;
+    if (b === 'warp'){ // push along the finger's movement
+      tx = -mx*s*1.15; ty = -my*s*1.15; margin = Math.sqrt(tx*tx+ty*ty);
+      LA.fill(1, 0, n+2); LB.fill(0, 0, n+2);
+    } else if (b === 'twirl'){ // the angle fades from the centre to the edge, so the image spirals instead of turning as a disc
       const a = (st.opt ? 1 : -1)*s*0.09, pw = 1.2 + (1-st.hard)*1.8;
-      dabMap(doc, L, x, y, r, st.hard, 2, (px,py,dx,dy,f) => { const t = a*Math.pow(1 - Math.hypot(dx,dy)/r, pw), c = Math.cos(t), sn = Math.sin(t); SX = x+dx*c-dy*sn; SY = y+dx*sn+dy*c; }); break; }
-    case 'bulge': { // smooth dome, gentle rate, so holding builds up gradually
-      const q = (st.opt ? 1 : -1)*s*0.02;
-      dabMap(doc, L, x, y, r, st.hard, r*0.03, (px,py,dx,dy,f) => { const u = 1 - (dx*dx+dy*dy)/(r*r), k = 1+q*u*u; SX = x+dx*k; SY = y+dy*k; }); break; }
-    case 'ripple': { const amp = r*0.12*s, wl = r/3, TAU = Math.PI*2;
-      dabMap(doc, L, x, y, r, st.hard, amp, (px,py,dx,dy,f) => { const dd = Math.hypot(dx,dy);
-        if (dd < .5){ SX = px; SY = py; return; } const k = amp*f*Math.sin(dd/wl*TAU)/dd; SX = px+dx*k; SY = py+dy*k; }); break; }
+      for (let i=0; i<=n+1; i++){ const t = a*Math.pow(Math.max(0, 1-i/n), pw); LA[i] = Math.cos(t); LB[i] = Math.sin(t); }
+    } else if (b === 'bulge'){ // smooth dome, gentle rate, so holding builds up gradually
+      const q = (st.opt ? 1 : -1)*s*0.02; margin = r*0.03;
+      for (let i=0; i<=n+1; i++){ const t = i/n, u = Math.max(0, 1-t*t); LA[i] = 1+q*u*u; LB[i] = 0; }
+    } else { // ripple: waves out from the centre, three per radius
+      const amp = r*0.12*s, w = 3*Math.PI*2; margin = amp;
+      for (let i=0; i<=n+1; i++){ const t = i/n; LA[i] = 1 + amp*LF[i]*(t ? Math.sin(t*w)/(t*r) : w/r); LB[i] = 0; }
+    }
+    return dispDab(doc, L, x, y, r, margin, tx, ty);
+  }
+  switch (b){
     case 'stretch': stretchDab(doc, L, st, x, y, mx, my); break;
     case 'smear':   smearDab(doc, L, st, x, y); break;
     case 'lens':    lensDab(doc, L, st, x, y); break;
@@ -543,7 +610,7 @@ function mirrorData(doc, L, mode, ang){
     const cx = (w-1)/2, cy = (h-1)/2, seg = Math.PI*2/radial, base = Number.isFinite(ang) ? ang*Math.PI/180 : (w >= h ? 0 : Math.PI/2);
     const refl = (v, n) => { const p = 2*(n-1); v = ((v % p) + p) % p; return v > n-1 ? p-v : v; };
     for (let y=0; y<h; y++) for (let x=0; x<w; x++){
-      const dx = x-cx, dy = y-cy, rad = Math.hypot(dx,dy);
+      const dx = x-cx, dy = y-cy, rad = Math.sqrt(dx*dx+dy*dy);
       let a = Math.atan2(dy,dx) - base; a = ((a % seg) + seg) % seg; if (a > seg/2) a = seg - a;
       samp(src, w, h, refl(cx + rad*Math.cos(base+a), w), refl(cy + rad*Math.sin(base+a), h), d, (y*w+x)*4);
     }
@@ -622,23 +689,173 @@ function applyOp(doc, op, k){
   }
 }
 
+</script>
+
+<!-- Background worker. The browser does not run this block; startBackground() starts it in a
+     worker together with the engine above. It keeps a full-size copy of the image and repeats
+     each edit on it as soon as it is made, so Save has only to put the layers together.
+     Messages in: init, run (one group of edits), undo, save.
+     Messages out: ready, ran, size (it had to shrink), prog, stage, saved, off (it stopped). -->
+<script type="text/js-worker" id="bgWorker">
+let doc = null, k = 1, lw = 0, lh = 0, budget = 0, steps = 20;
+let log = [], hist = [], queue = [], working = false, left = 0, saving = 0, t0 = 0, cur = null;
+const ABORT = new Error('undone');
+const yieldNow = () => new Promise(r => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); });
+// Pause now and then so new messages (an undo, a save) can arrive, and report progress to a waiting save.
+async function breathe(){ if (performance.now() - t0 > 50){ if (saving) postMessage({t:'prog', left:Math.max(0, left)}); await yieldNow(); t0 = performance.now(); } }
+const costOf = ops => ops.reduce((a, op) => a + (op.t === 'stroke' ? op.d.length*op.r*op.r : lw*lh/4), 0);
+
+onmessage = e => {
+  const m = e.data;
+  if (m.t === 'init'){ init(m); return pump(); }
+  if (m.t === 'undo' && queue.length && queue[queue.length-1].t === 'run'){   // not started yet: just drop it
+    const it = queue.pop(); left -= it.cost; postMessage({t:'ran', id:it.id}); return;
+  }
+  if (m.t === 'undo' && cur && !queue.length){   // undoing the edit in progress: stop it
+    if (cur.t === 'rebuild') cur.more++; else cur.abort = true;
+    return;
+  }
+  m.cost = m.t === 'run' ? costOf(m.ops) : 0; left += m.cost;
+  if (m.t === 'save') saving++;
+  queue.push(m); pump();
+};
+function stop(why){ postMessage({t:'off', why:String(why)}); close(); }
+function init(m){
+  try {
+    self.CONTENT = {gradients:m.gradients};
+    lw = m.lw; lh = m.lh; budget = m.budget; steps = m.steps; k = m.w/lw;
+    doc = {w:m.w, h:m.h, layers:[], capt:null};
+    doc.base = bitmapData(m.bmp, m.w, m.h); m.bmp.close();
+    doc.layers = [newLayer(doc, 1, 'Photo', doc.base.slice())];
+    postMessage({t:'ready'});
+  } catch(err){ stop(err); }
+}
+async function pump(){
+  if (working || !doc) return; working = true; t0 = performance.now();
+  try {
+    while (queue.length){
+      const m = queue.shift();
+      if (m.t === 'run') await run(m); else if (m.t === 'undo') await undo(); else await save(m);
+    }
+    left = 0;
+  } catch(err){ stop(err); }
+  working = false;
+}
+// The same steps as applyOp, with pauses between brush dabs.
+async function apply(ops){
+  for (const op of ops){
+    if (op.t === 'stroke'){
+      const L = doc.layers.find(l => l.id === op.id), per = op.r*op.r;
+      if (!L){ left -= op.d.length*per; continue; }
+      touch(doc, L); const st = strokeCtx(doc, L, op, k);
+      for (const d of op.d){ dabAt(doc, L, st, d, k); left -= per; await breathe(); if (cur && (cur.abort || cur.more)) throw ABORT; }
+    } else { applyOp(doc, op, k); left -= lw*lh/4; await breathe(); if (cur && (cur.abort || cur.more)) throw ABORT; }
+  }
+}
+async function run(m){
+  log.push(m.ops); beginCapture(doc); cur = m;
+  try { await apply(m.ops); }
+  catch(err){
+    if (err !== ABORT) throw err;
+    const c = doc.capt;   // the capture holds whole copies of the layers it changed: put them back
+    for (const p of c.patches){ p.L.data.set(p.data); p.L.dirty = true; }
+    doc.layers = c.layers; doc.capt = null; log.pop();
+    left = queue.reduce((a, q) => a + q.cost, 0);
+    postMessage({t:'ran', id:m.id}); return;
+  } finally { cur = null; }
+  const e = endCapture(doc);
+  hist.push({layers:e.layers, patches:e.patches, bytes:e.patches.reduce((a,p) => a + p.data.length, 0)});
+  fitMemory();
+  postMessage({t:'ran', id:m.id});
+}
+async function undo(){
+  if (!log.length) return;
+  log.pop(); const e = hist.pop();
+  if (e){ for (let i=e.patches.length-1; i>=0; i--) restorePatch(doc, e.patches[i]); doc.layers = e.layers.slice(); return; }
+  // Undo went further back than the full-size history: start again from the photo.
+  // Undos that arrive meanwhile restart it with a shorter log (one rebuild, not one each),
+  // and the last steps are recorded again, so the next undos are quick.
+  const rb = cur = {t:'rebuild', more:0};
+  try {
+    for (;;){
+      let start = 0; for (let i=log.length-1; i>=0; i--) if (log[i].some(op => op.t === 'reset')){ start = i; break; }
+      const todo = log.slice(start);
+      doc.capt = null; hist = []; doc.layers = [newLayer(doc, 1, 'Photo', doc.base.slice())];
+      left = todo.reduce((a,g) => a + costOf(g), 0) + queue.reduce((a,q) => a + q.cost, 0);
+      try {
+        for (let i=0; i<todo.length; i++){
+          const record = i >= todo.length - steps;
+          if (record) beginCapture(doc);
+          await apply(todo[i]);
+          if (record){ const e = endCapture(doc); hist.push({layers:e.layers, patches:e.patches, bytes:e.patches.reduce((a,p) => a + p.data.length, 0)}); fitMemory(); }
+        }
+        if (!rb.more) return;
+      } catch(err){ if (err !== ABORT) throw err; }
+      for (; rb.more && log.length; rb.more--) log.pop();
+      rb.more = 0;
+    }
+  } finally { cur = null; }
+}
+// Keep within the memory budget: first shorten the undo history, then make the copy smaller.
+function fitMemory(){
+  while (hist.length > steps) hist.shift();
+  const held = () => { const ls = new Set(doc.layers); let b = 0; for (const h of hist){ b += h.bytes; for (const L of h.layers) ls.add(L); }
+    return b + (ls.size + 2)*doc.w*doc.h*4; };   // layers, the photo and one working copy
+  while (hist.length && held() > budget) hist.shift();
+  if (held() > budget) shrink(budget/(4*(doc.layers.length + 2)));
+}
+function shrink(px){
+  const s = Math.sqrt(px/(doc.w*doc.h)), w = Math.round(doc.w*s), h = Math.round(doc.h*s);
+  if (w <= lw) throw new Error('not enough memory for a copy larger than the editing size');
+  const scale = data => { const c = new OffscreenCanvas(doc.w, doc.h); c.getContext('2d').putImageData(new ImageData(data, doc.w, doc.h), 0, 0);
+    const out = bitmapData(c, w, h); c.width = c.height = 0; return out; };
+  hist = []; doc.capt = null; doc.base = scale(doc.base);
+  for (const L of doc.layers){ L.data = scale(L.data); L.cv = L.cx = null; L.dirty = true; }
+  doc.w = w; doc.h = h; k = w/lw;
+  for (const L of doc.layers) L.img = new ImageData(L.data, w, h);
+  postMessage({t:'size', w, h});
+}
+async function save(m){
+  saving--;
+  const W = doc.w, H = doc.h, w = Math.max(1, Math.round(W*m.scale)), h = Math.max(1, Math.round(H*m.scale));
+  postMessage({t:'stage', id:m.id});
+  let out = new OffscreenCanvas(W, H), ctx = out.getContext('2d'), tmp = new OffscreenCanvas(W, H), tc = tmp.getContext('2d');
+  for (const L of doc.layers){
+    const p = m.props.find(q => q.id === L.id) || L; if (!p.visible) continue;
+    tc.putImageData(L.img.data === L.data ? L.img : new ImageData(L.data, W, H), 0, 0);
+    ctx.globalAlpha = p.opacity; ctx.globalCompositeOperation = p.blend; ctx.drawImage(tmp, 0, 0);
+  }
+  tmp.width = tmp.height = 0;
+  if (w !== W){ const small = new OffscreenCanvas(w, h), sx = small.getContext('2d'); sx.imageSmoothingQuality = 'high'; sx.drawImage(out, 0, 0, w, h); out.width = out.height = 0; out = small; ctx = sx; }
+  ctx.globalAlpha = 1;
+  if (m.type === 'image/jpeg'){ ctx.globalCompositeOperation = 'destination-over'; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h); }
+  const blob = await out.convertToBlob({type:m.type, quality:.92});
+  out.width = out.height = 0;
+  postMessage({t:'saved', id:m.id, blob});
+}
+</script>
+
+<script>
 /* ---- history ---- */
 function pushHist(e, ops, fromRedo){
-  S.log.push(ops);
+  S.log.push(ops); bgSend(ops);
   S.hist.push({ops, layers:e.layers, patches:e.patches, bytes:e.patches.reduce((a,p) => a + p.data.length, 0)});
   if (!fromRedo) S.fut = [];
   const lim = CONTENT.limits; let total = S.hist.reduce((a,h) => a + h.bytes, 0);
   while (S.hist.length > lim.undoSteps || (S.hist.length > 1 && total > lim.undoMB*1e6)){ total -= S.hist[0].bytes; S.hist.shift(); }
   changed();
 }
-function runOps(ops, fromRedo){
-  const doc = S.doc; beginCapture(doc);
+// active: the layer to select afterwards (for new layers), so the screen is redrawn only once.
+function runOps(ops, fromRedo, active){
+  const doc = S.doc, t0 = performance.now(); beginCapture(doc);
   for (const op of ops) applyOp(doc, op, 1);
+  ops.ms = performance.now() - t0;
+  if (active) S.active = active;
   pushHist(endCapture(doc), ops, fromRedo);
 }
 function undo(){
   const e = S.hist.pop(); if (!e) return;
-  S.log.pop();
+  S.log.pop(); if (S.bg) S.bg.worker.postMessage({t:'undo'});
   for (let i=e.patches.length-1; i>=0; i--) restorePatch(S.doc, e.patches[i]);
   S.doc.layers = e.layers.slice(); S.fut.push(e.ops); changed();
 }
@@ -663,6 +880,7 @@ function buildDoc(){
   el.view.width = w; el.view.height = h; vctx = el.view.getContext('2d');
   document.body.classList.add('has-doc');
   fitView(); renderAll(); S.rev++; requestDraw();
+  startBackground();
 }
 
 /* ---- saving at full size ---- */
@@ -675,58 +893,149 @@ function peakLayers(){
   }
   return p;
 }
+// Full size: the background copy's size, or else what saving can safely rebuild with this many layers.
 function sizeOptions(){
   const lim = CONTENT.limits, doc = S.doc, ow = S.origW, oh = S.origH;
-  const maxPx = Math.min(ow*oh, lim.maxExportMP*1e6, lim.exportMB*1e6/(4*(peakLayers()+3)));
-  const sc = Math.min(1, Math.sqrt(maxPx/(ow*oh)));
-  const full = {id:'full', w:Math.round(ow*sc), h:0}; full.h = Math.round(doc.h * full.w/doc.w);
-  const opts = [];
+  let full;
+  if (S.bg) full = {id:'full', w:S.bg.w, h:S.bg.h};
+  else {
+    const maxPx = Math.min(ow*oh, lim.maxExportMP*1e6, lim.exportMB*1e6/(4*(peakLayers()+3)));
+    const w = Math.round(ow*Math.min(1, Math.sqrt(maxPx/(ow*oh)))); full = {id:'full', w, h:Math.round(doc.h*w/doc.w)};
+  }
+  const sc = full.w/ow, opts = [];
   const scr = {id:'screen', label:'Editing size', w:doc.w, h:doc.h, note:'Instant'};
   if (full.w <= doc.w){ scr.label = 'Full size'; scr.note = 'Instant'; }
   else {
-    full.label = sc < .999 ? 'Largest this phone can handle' : 'Full size'; full.note = 'Takes a few seconds';
+    full.label = sc < .999 ? 'Largest this phone can handle' : 'Full size';
     opts.push(full);
-    if (full.w > doc.w*1.6){ const mw = Math.round(Math.sqrt(full.w*doc.w)); opts.push({id:'medium', label:'Medium', w:mw, h:Math.round(doc.h*mw/doc.w), note:'Quicker'}); }
+    if (full.w > doc.w*1.6){ const mw = Math.round(Math.sqrt(full.w*doc.w)); opts.push({id:'medium', label:'Medium', w:mw, h:Math.round(doc.h*mw/doc.w)}); }
+    for (const o of opts) o.note = saveTime(o.w, o.h);
   }
   opts.push(scr);
   return {opts, capped: sc < .999};
 }
-async function renderAt(W, H, prog, force){
+// Saving above the editing size redoes every edit on more pixels: about (W / editing width)² times
+// as long as the edits took here, plus encoding. Back to the last "Back to the original", which starts afresh.
+// With the background copy, only the edits it has not finished yet are left to do.
+function saveTime(W, H){
+  let ms = 0;
+  if (S.bg){ for (const ops of S.bg.pending.values()) ms += (ops.ms || 0) * (S.bg.w/S.doc.w)**2; }
+  else for (let i=S.log.length-1; i>=0 && !S.log[i].some(op => op.t === 'reset'); i--) ms += (S.log[i].ms || 0) * (W/S.doc.w)**2;
+  const s = ms/1000 + W*H/4e6;
+  return s < 5 ? 'A few seconds' : s < 60 ? `About ${Math.ceil(s/5)*5} seconds` : `About ${Math.round(s/60)} min`;
+}
+/* ---- background full-size copy (see the bgWorker script) ---- */
+function startBackground(){
+  stopBackground();
+  const lim = CONTENT.limits, doc = S.doc, ow = S.origW, oh = S.origH;
+  const sc = Math.min(1, Math.sqrt(Math.min(ow*oh, lim.maxExportMP*1e6, lim.bgMB*1e6/(4*3))/(ow*oh)));
+  const w = Math.round(ow*sc), h = Math.round(doc.h*w/doc.w);
+  if (w <= doc.w || !window.Worker || typeof OffscreenCanvas === 'undefined') return;   // nothing to gain, or not supported
+  let worker, url;
+  try {
+    url = URL.createObjectURL(new Blob([$('#engine').textContent, '\n', $('#bgWorker').textContent], {type:'text/javascript'}));
+    worker = new Worker(url);
+  } catch(e){ if (url) URL.revokeObjectURL(url); return; }
+  const bg = S.bg = {worker, url, w, h, seq:0, pending:new Map(), jobs:new Map()};
+  worker.onmessage = e => onBg(bg, e.data);
+  worker.onerror = () => bgOff(bg);
+  createImageBitmap(S.orig).then(bmp => worker.postMessage({t:'init', bmp, w, h, lw:doc.w, lh:doc.h,
+    budget:lim.bgMB*1e6, steps:lim.undoSteps, gradients:CONTENT.gradients}, [bmp])).catch(() => bgOff(bg));
+}
+function stopBackground(){ if (S.bg) bgOff(S.bg); }
+function bgOff(bg){   // from now on, saving repeats the edits instead (renderAt)
+  if (S.bg !== bg) return;
+  bg.worker.terminate(); URL.revokeObjectURL(bg.url); S.bg = null;
+  for (const j of bg.jobs.values()) j.reject(new Error('background copy stopped'));
+  refreshSave();
+}
+function bgSend(ops){
+  if (!S.bg) return;
+  const id = ++S.bg.seq; S.bg.pending.set(id, ops); S.bg.worker.postMessage({t:'run', id, ops});
+}
+function onBg(bg, m){
+  if (S.bg !== bg) return;
+  switch (m.t){
+    case 'ran': bg.pending.delete(m.id); refreshSave(); break;   // the time left in the Save sheet goes down
+    case 'size': bg.w = m.w; bg.h = m.h; refreshSave(); break;
+    case 'prog': for (const j of bg.jobs.values()) j.prog(m.left); break;
+    case 'stage': el.busyText.textContent = 'Saving…'; el.busyBar.style.width = '100%'; break;
+    case 'saved': { const j = bg.jobs.get(m.id); bg.jobs.delete(m.id); if (j) j.resolve(m.blob); break; }
+    case 'off': bgOff(bg); break;
+  }
+}
+function bgSave(o, type){
+  const bg = S.bg, id = ++bg.seq, props = S.doc.layers.map(l => ({id:l.id, visible:l.visible, opacity:l.opacity, blend:l.blend}));
+  if (bg.pending.size) el.busyText.textContent = 'Finishing the full-size copy…';
+  let total = 0;
+  return new Promise((resolve, reject) => {
+    bg.jobs.set(id, {resolve, reject, prog: left => { total = Math.max(total, left); el.busyBar.style.width = Math.round((total ? 1 - left/total : 1)*100) + '%'; }});
+    bg.worker.postMessage({t:'save', id, scale:o.w/bg.w, props, type});
+  });
+}
+// Update the times in an open Save sheet in place (redrawing it could swallow a tap); redraw only if the sizes changed.
+function refreshSave(){
+  if (S.sheet !== 'save') return;
+  const opts = sizeOptions().opts;
+  for (const o of opts){ const n = el.sheetBody.querySelector(`[data-note="${o.id}"]`); if (!n || !n.parentNode.textContent.startsWith(`${o.w} × ${o.h}`)) return renderSheet(); n.textContent = o.note; }
+}
+
+// Let the page draw the progress bar. A message channel resumes at once, where setTimeout waits 4 ms or more.
+const yieldNow = () => new Promise(r => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); });
+// Replays the edit log at W × H. Layers are composited through one shared canvas to keep memory down.
+async function renderAt(W, H, prog){
   const live = S.doc, k = W/live.w;
-  if (W === live.w && !force){ const c = mkCanvas(W, H); compositeTo(live, c.getContext('2d'), live.layers); return c; }
+  if (W === live.w){ const c = mkCanvas(W, H); compositeTo(live, c.getContext('2d'), live.layers); return c; }
   const doc = {w:W, h:H, layers:[], capt:null};
   doc.base = bitmapData(S.orig, W, H);
   const ops = S.log.flat(); let start = 0, firstId = 1;
   for (let i=ops.length-1; i>=0; i--) if (ops[i].t === 'reset'){ start = i+1; firstId = ops[i].nid; break; }
   doc.layers = [newLayer(doc, firstId, 'Photo', doc.base.slice())];
-  let total = 0, done = 0; for (let i=start; i<ops.length; i++) total += ops[i].t === 'stroke' ? ops[i].d.length : 20;
+  // Progress is weighted by brush area (dabs × radius²); whole-layer operations count as a large dab.
+  const cost = op => op.t === 'stroke' ? op.d.length*op.r*op.r : live.w*live.h/4;
+  let total = 0, done = 0; for (let i=start; i<ops.length; i++) total += cost(ops[i]);
   let t0 = performance.now();
-  const breathe = async () => { if (performance.now()-t0 > 40){ prog(total ? done/total : 1); await new Promise(r => setTimeout(r, 0)); t0 = performance.now(); } };
+  const breathe = async () => { if (performance.now()-t0 > 50){ prog(total ? done/total : 1); await yieldNow(); t0 = performance.now(); } };
   for (let i=start; i<ops.length; i++){
     const op = ops[i];
     if (op.t === 'stroke'){
-      const L = doc.layers.find(l => l.id === op.id);
-      if (L){ const st = strokeCtx(doc, L, op, k); for (const d of op.d){ dabAt(doc, L, st, d, k); done++; if ((done & 7) === 0) await breathe(); } }
-      else done += op.d.length;
-    } else { applyOp(doc, op, k); done += 20; await breathe(); }
+      const L = doc.layers.find(l => l.id === op.id), per = op.r*op.r;
+      if (L){ const st = strokeCtx(doc, L, op, k); for (const d of op.d){ dabAt(doc, L, st, d, k); done += per; await breathe(); } }
+      else done += cost(op);
+    } else { applyOp(doc, op, k); done += cost(op); await breathe(); }
   }
-  for (const L of doc.layers){ const m = live.layers.find(x => x.id === L.id); if (m){ L.visible = m.visible; L.opacity = m.opacity; L.blend = m.blend; } }
-  prog(1);
-  const c = mkCanvas(W, H); compositeTo(doc, c.getContext('2d'), doc.layers);
-  for (const L of doc.layers) if (L.cv) L.cv.width = L.cv.height = 0;
-  doc.base = null; doc.layers = [];
+  prog(1); await yieldNow();
+  const c = mkCanvas(W, H), ctx = c.getContext('2d'), tmp = mkCanvas(W, H), tctx = tmp.getContext('2d');
+  for (const L of doc.layers){
+    const m = live.layers.find(x => x.id === L.id) || L; if (!m.visible) continue;
+    tctx.putImageData(L.img.data === L.data ? L.img : new ImageData(L.data, W, H), 0, 0);
+    ctx.globalAlpha = m.opacity; ctx.globalCompositeOperation = m.blend; ctx.drawImage(tmp, 0, 0);
+  }
+  tmp.width = tmp.height = 0; doc.base = null; doc.layers = [];
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
   return c;
 }
 async function makeBlob(){
   const {opts} = sizeOptions(), o = opts.find(x => x.id === S.expSize) || opts[0];
   const key = [S.rev, o.w, o.h, S.fmt].join('|');
   if (S.expCache && S.expCache.key === key) return S.expCache;
+  S.expCache = null;   // let the old image go before making a new one
   busy(true, 'Preparing your image…');
   try {
-    let c = await renderAt(o.w, o.h, p => { el.busyBar.style.width = Math.round(p*100) + '%'; });
     const type = S.fmt === 'png' ? 'image/png' : 'image/jpeg';
-    if (type === 'image/jpeg'){ const j = mkCanvas(o.w, o.h), x = j.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0,0,o.w,o.h); x.drawImage(c,0,0); c.width = c.height = 0; c = j; }
-    const blob = await new Promise(r => c.toBlob(r, type, .92)); c.width = c.height = 0;
+    let blob = null;
+    if (S.bg && o.id !== 'screen'){
+      try { blob = await bgSave(o, type); }
+      catch(e){ busy(true, 'Preparing your image…'); }   // the background copy stopped: repeat the edits below
+    }
+    if (!blob){
+      const c = await renderAt(o.w, o.h, p => { el.busyBar.style.width = Math.round(p*100) + '%'; });
+      if (type === 'image/jpeg'){ // JPEG has no transparency: put black behind
+        const x = c.getContext('2d'); x.globalCompositeOperation = 'destination-over'; x.fillStyle = '#000'; x.fillRect(0, 0, o.w, o.h);
+      }
+      el.busyText.textContent = 'Saving…';
+      blob = await new Promise(r => c.toBlob(r, type, .92)); c.width = c.height = 0;
+    }
     if (!blob) throw new Error('no blob');
     const t = new Date(), pad = n => String(n).padStart(2,'0');
     const name = `abstract-lab-${t.getFullYear()}${pad(t.getMonth()+1)}${pad(t.getDate())}-${pad(t.getHours())}${pad(t.getMinutes())}.${S.fmt === 'png' ? 'png' : 'jpg'}`;
@@ -771,12 +1080,14 @@ function makeRandomOps(seed){
   return {ops, newActive};
 }
 const neutralAdjust = () => ({hue:0, sat:0, bri:0, con:0, post:0, grad:-1, gamt:70, inv:false});
+const isNeutral = a => !a.hue && !a.sat && !a.bri && !a.con && a.post < 2 && a.grad < 0 && !a.inv;
 
 /* ================= display ================= */
 const $ = s => document.querySelector(s);
 const el = {stage:$('#stage'), view:$('#view'), cursor:$('#cursor'), srcMark:$('#srcMark'), toast:$('#toast'),
   busy:$('#busy'), busyBar:$('#busyBar'), busyText:$('#busyText'), opts:$('#opts'), tools:$('#tools'),
-  sheet:$('#sheet'), sheetTitle:$('#sheetTitle'), sheetBody:$('#sheetBody'), fileIn:$('#fileIn'), camIn:$('#camIn')};
+  sheet:$('#sheet'), sheetTitle:$('#sheetTitle'), sheetBody:$('#sheetBody'), fileIn:$('#fileIn'), camIn:$('#camIn'),
+  undo:$('#undoBtn'), redo:$('#redoBtn'), save:$('#saveBtn')};
 let vctx = null, drawQ = false, stageRect = el.stage.getBoundingClientRect();
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const icon = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${CONTENT.icons[n]}"/></svg>`;
@@ -806,7 +1117,7 @@ function busy(on, text){ el.busy.hidden = !on; if (text) el.busyText.textContent
 
 function renderAll(){ renderTop(); renderTools(); renderOpts(); renderSheet(); placeSrcMark(); }
 function renderTop(){
-  $('#undoBtn').disabled = !S.hist.length; $('#redoBtn').disabled = !S.fut.length; $('#saveBtn').disabled = !S.doc;
+  el.undo.disabled = !S.hist.length; el.redo.disabled = !S.fut.length; el.save.disabled = !S.doc;
 }
 function renderTools(){
   const dis = S.doc ? '' : ' disabled';
@@ -913,8 +1224,8 @@ function saveHTML(){
   if (!opts.some(o => o.id === S.expSize)) S.expSize = opts[0].id;
   const canShare = !!(navigator.canShare && navigator.share);
   return `<h3>Size</h3>
-    <div class="grid2">${opts.map(o => `<button class="btn${S.expSize === o.id ? ' on' : ''}" data-act="expSize" data-id="${o.id}" aria-pressed="${S.expSize === o.id}">${esc(o.label)}<br><small>${o.w} × ${o.h} · ${esc(o.note)}</small></button>`).join('')}</div>
-    ${capped ? `<p class="note">The original photo is ${S.origW} × ${S.origH}. With ${peakLayers()} layers, the largest size this app saves safely on a phone is shown above.</p>` : ''}
+    <div class="grid2">${opts.map(o => `<button class="btn${S.expSize === o.id ? ' on' : ''}" data-act="expSize" data-id="${o.id}" aria-pressed="${S.expSize === o.id}">${esc(o.label)}<br><small>${o.w} × ${o.h} · <span data-note="${o.id}">${esc(o.note)}</span></small></button>`).join('')}</div>
+    ${capped ? `<p class="note">The original photo is ${S.origW} × ${S.origH}. The size above is the largest this app can save safely on a phone; more layers can make it smaller.</p>` : ''}
     <h3>Format</h3>
     <div class="seg"><button data-act="fmt" data-id="jpeg" aria-pressed="${S.fmt === 'jpeg'}">JPEG (smaller)</button><button data-act="fmt" data-id="png" aria-pressed="${S.fmt === 'png'}">PNG (best quality)</button></div>
     <div class="grid2" style="margin-top:14px">
@@ -930,9 +1241,8 @@ function updatePreview(){
   if (prevQ) return; prevQ = true;
   requestAnimationFrame(() => {
     prevQ = false; const L = activeLayer(); if (!L || S.sheet !== 'colour') return;
-    const a = S.adj, neutral = !a.hue && !a.sat && !a.bri && !a.con && a.post < 2 && (a.grad < 0) && !a.inv;
-    if (neutral){ S.preview = null; requestDraw(); return; }
-    const data = L.data.slice(); adjustData(data, a);
+    if (isNeutral(S.adj)){ S.preview = null; requestDraw(); return; }
+    const data = L.data.slice(); adjustData(data, S.adj);
     if (!S.preview || S.preview.cv.width !== S.doc.w || S.preview.cv.height !== S.doc.h){ const cv = mkCanvas(S.doc.w, S.doc.h); S.preview = {id:L.id, cv, cx:cv.getContext('2d')}; }
     S.preview.id = L.id; S.preview.cx.putImageData(new ImageData(data, S.doc.w, S.doc.h), 0, 0); requestDraw();
   });
@@ -987,15 +1297,14 @@ function layerOp(act){
   const props = ids => ids.map(id => { const l = ls.find(x => x.id === id); return {id, v:l.visible, o:l.opacity, b:l.blend}; });
   if ((act === 'dup' || act === 'orig') && ls.length >= max) return toast(`You can have up to ${max} layers.`);
   if (act === 'split' && ls.length+2 > max) return toast(`Splitting needs room for 2 more layers (up to ${max}).`);
-  if (act === 'dup'){ const nid = S.nextId++; runOps([{t:'dup', id:L.id, nid}]); S.active = nid; }
-  else if (act === 'orig'){ const nid = S.nextId++; runOps([{t:'orig', nid}]); S.active = nid; }
-  else if (act === 'split'){ const ids = [S.nextId++, S.nextId++, S.nextId++]; runOps([{t:'split', id:L.id, ids, g:ids[0]}]); S.active = ids[0]; toast('Split into red, green and blue. Pick a channel and use Move or Warp on it.', 3500); }
-  else if (act === 'combine'){ const ids = ls.filter(l => l.group === L.group).map(l => l.id); const nid = S.nextId++;
-    runOps([{t:'merge', ids, nid, name:'Recombined', props:props(ids)}]); S.active = nid; }
+  if (act === 'dup'){ const nid = S.nextId++; runOps([{t:'dup', id:L.id, nid}], false, nid); }
+  else if (act === 'orig'){ const nid = S.nextId++; runOps([{t:'orig', nid}], false, nid); }
+  else if (act === 'split'){ const ids = [S.nextId++, S.nextId++, S.nextId++]; runOps([{t:'split', id:L.id, ids, g:ids[0]}], false, ids[0]); toast('Split into red, green and blue. Pick a channel and use Move or Warp on it.', 3500); }
+  else if (act === 'combine'){ const ids = ls.filter(l => l.group === L.group).map(l => l.id), nid = S.nextId++;
+    runOps([{t:'merge', ids, nid, name:'Recombined', props:props(ids)}], false, nid); }
   else if (act === 'mergeDown'){ const i = ls.indexOf(L); if (i < 1) return; const below = ls[i-1], nid = S.nextId++;
-    runOps([{t:'merge', ids:[below.id, L.id], nid, name:below.name, props:props([below.id, L.id])}]); S.active = nid; }
+    runOps([{t:'merge', ids:[below.id, L.id], nid, name:below.name, props:props([below.id, L.id])}], false, nid); }
   else if (act === 'del'){ if (ls.length < 2) return toast('Keep at least one layer.'); runOps([{t:'del', id:L.id}]); }
-  changed();
 }
 
 document.addEventListener('click', e => {
@@ -1019,8 +1328,7 @@ document.addEventListener('click', e => {
       placeSrcMark(); break; }
     case 'mirror': case 'colour': case 'layers':
       if (S.sheet === act) closeSheet(); else openSheet(act); break;
-    case 'random': { const {ops, newActive} = makeRandomOps((Date.now() ^ (Math.random()*1e9)) | 0); runOps(ops);
-      if (newActive) { S.active = newActive; changed(); }
+    case 'random': { const {ops, newActive} = makeRandomOps((Date.now() ^ (Math.random()*1e9)) | 0); runOps(ops, false, newActive);
       toast('Random mix added. Undo removes it; press Random again for another.', 3200); break; }
     case 'quality': if (id === S.quality) break;
       if (S.doc && S.log.length){ S.pendingQ = id; renderSheet(); }
@@ -1028,13 +1336,13 @@ document.addEventListener('click', e => {
       break;
     case 'qCancel': S.pendingQ = null; renderSheet(); break;
     case 'qConfirm': S.quality = S.pendingQ; S.pendingQ = null; saveSettings(); buildDoc(); renderSheet(); toast('Quality changed. Starting again from the original photo.'); break;
-    case 'reset': if (!S.doc) break; runOps([{t:'reset', nid:S.nextId++}]); S.active = S.doc.layers[0].id; changed(); closeSheet(); toast('Back to the original. Undo brings your edits back.'); break;
-    case 'mirrorDo': runOps([/^k\d\d?$/.test(id) && id !== 'k4' ? {t:'mirror', id:S.active, m:id, ang:S.kAng} : {t:'mirror', id:S.active, m:id}]); break;
+    case 'reset': { if (!S.doc) break; const nid = S.nextId++; runOps([{t:'reset', nid}], false, nid); closeSheet(); toast('Back to the original. Undo brings your edits back.'); break; }
+    case 'mirrorDo': runOps([{t:'mirror', id:S.active, m:id, ang:S.kAng}]); break;   // ang is used only by the kaleidoscopes
     case 'invert': S.adj.inv = !S.adj.inv; renderSheet(); updatePreview(); break;
     case 'grad': S.adj.grad = +id; renderSheet(); updatePreview(); break;
     case 'adjReset': S.adj = neutralAdjust(); renderSheet(); updatePreview(); break;
-    case 'adjApply': { const a = S.adj, neutral = !a.hue && !a.sat && !a.bri && !a.con && a.post < 2 && a.grad < 0 && !a.inv;
-      S.preview = null; if (!neutral) runOps([{t:'adjust', id:S.active, p:{...a}}]); S.sheet = null; el.sheet.hidden = true; requestDraw();
+    case 'adjApply': { const neutral = isNeutral(S.adj);
+      S.preview = null; if (!neutral) runOps([{t:'adjust', id:S.active, p:{...S.adj}}]); S.sheet = null; el.sheet.hidden = true; requestDraw();
       if (!neutral) toast('Colour applied. Undo removes it.'); break; }
     case 'eye': { const l = S.doc.layers.find(x => x.id === +id); if (l){ l.visible = !l.visible; S.rev++; requestDraw(); renderSheet(); } break; }
     case 'pick': S.active = +id; renderSheet(); break;
@@ -1103,21 +1411,22 @@ function beginStroke(p){
   if (!L.visible){ toast('This layer is hidden. Show it in Layers to paint on it.'); return; }
   const t = toolById(S.tool), cfg = S.set[t.id], doc = S.doc;
   beginCapture(doc); touch(doc, L);
-  if (t.kind === 'move'){ stroke = {kind:'move', L, start:p, snap:doc.capt.patches[0].data, dx:0, dy:0}; return; }
+  if (t.kind === 'move'){ stroke = {kind:'move', L, start:p, snap:doc.capt.patches[0].data, dx:0, dy:0, ms:0}; return; }
   const op = {t:'stroke', id:L.id, b:t.id, r:radius(), s:cfg.strength, soft:cfg.soft, o:cfg.opt, d:[]};
   if (t.id === 'lens'){ op.p0 = [r2(p.x), r2(p.y)]; op.a = (cfg.opt === 1 && S.magSrc) ? [r2(S.magSrc.x), r2(S.magSrc.y)] : op.p0.slice(); }
-  stroke = {kind:t.kind, L, op, st:strokeCtx(doc, L, op, 1), last:p, cur:p, lastT:performance.now()};
+  stroke = {kind:t.kind, L, op, st:strokeCtx(doc, L, op, 1), last:p, cur:p, lastT:performance.now(), ms:0};
   if (t.kind === 'hold'){ addDab(p.x, p.y, 0, 0); requestAnimationFrame(holdLoop); }
   else if (t.id === 'ripple' || t.id === 'smear' || t.id === 'lens') addDab(p.x, p.y, 0, 0);
 }
 function addDab(x, y, mx, my){
-  const d = [r2(x), r2(y), r2(mx), r2(my)]; stroke.op.d.push(d);
-  dabAt(S.doc, stroke.L, stroke.st, d, 1); requestDraw();
+  const d = [r2(x), r2(y), r2(mx), r2(my)], t0 = performance.now(); stroke.op.d.push(d);
+  dabAt(S.doc, stroke.L, stroke.st, d, 1); stroke.ms += performance.now() - t0; requestDraw();
 }
 function moveStroke(p){
   if (stroke.kind === 'move'){
     stroke.dx = Math.round(p.x - stroke.start.x); stroke.dy = Math.round(p.y - stroke.start.y);
-    moveInto(S.doc, stroke.L.data, stroke.snap, stroke.dx, stroke.dy); markAll(S.doc, stroke.L); requestDraw(); return;
+    const t0 = performance.now(); moveInto(S.doc, stroke.L.data, stroke.snap, stroke.dx, stroke.dy); stroke.ms = performance.now() - t0;
+    markAll(S.doc, stroke.L); requestDraw(); return;
   }
   stroke.cur = p; if (stroke.kind === 'hold') return;
   const sp = Math.max(1, stroke.st.r*(stroke.op.b === 'ripple' ? 0.3 : 0.12)); let lx = stroke.last.x, ly = stroke.last.y, dist = Math.hypot(p.x-lx, p.y-ly), guard = 0;
@@ -1139,10 +1448,10 @@ function endStroke(){
   const doc = S.doc;
   if (s.kind === 'move'){
     if (!s.dx && !s.dy){ doc.capt = null; return; }
-    pushHist(endCapture(doc), [{t:'move', id:s.L.id, dx:s.dx, dy:s.dy}]); return;
+    const g = [{t:'move', id:s.L.id, dx:s.dx, dy:s.dy}]; g.ms = s.ms; pushHist(endCapture(doc), g); return;
   }
   if (!s.op.d.length){ doc.capt = null; return; }
-  pushHist(endCapture(doc), [s.op]);
+  const g = [s.op]; g.ms = s.ms; pushHist(endCapture(doc), g);
 }
 function cancelStroke(){
   const s = stroke; stroke = null; if (!s) return;
@@ -1150,14 +1459,14 @@ function cancelStroke(){
   for (const p of c.patches){ p.L.data.set(p.data); p.L.dirty = true; }
   S.doc.capt = null; S.doc.layers = c.layers; requestDraw();
 }
-const mid = (a,b) => ({x:(a.x+b.x)/2, y:(a.y+b.y)/2}), dist2 = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
+const mid = (a,b) => ({x:(a.x+b.x)/2, y:(a.y+b.y)/2}), gap = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
 function startGesture(){
   const [a,b] = [...pts.values()];
-  gest = {d0:Math.max(1, dist2(a,b)), m0:mid(a,b), z0:S.view.z, x0:S.view.x, y0:S.view.y};
+  gest = {d0:Math.max(1, gap(a,b)), m0:mid(a,b), z0:S.view.z, x0:S.view.x, y0:S.view.y};
 }
 function moveGesture(){
   const [a,b] = [...pts.values()], m = mid(a,b), v = S.view;
-  const z = clamp(gest.z0 * dist2(a,b)/gest.d0, v.fit*.5, Math.max(12, v.fit*4));
+  const z = clamp(gest.z0 * gap(a,b)/gest.d0, v.fit*.5, Math.max(12, v.fit*4));
   const px = (gest.m0.x - stageRect.left - gest.x0)/gest.z0, py = (gest.m0.y - stageRect.top - gest.y0)/gest.z0;
   v.z = z; v.x = m.x - stageRect.left - px*z; v.y = m.y - stageRect.top - py*z; applyView();
 }
@@ -1206,7 +1515,7 @@ document.addEventListener('keydown', e => {
 window.addEventListener('beforeunload', e => { if (S.log.length){ e.preventDefault(); e.returnValue = ''; } });
 
 /* ---- start ---- */
-$('#menuBtn').innerHTML = icon('menu'); $('#undoBtn').innerHTML = icon('undo'); $('#redoBtn').innerHTML = icon('redo'); $('#closeBtn').innerHTML = icon('close');
+$('#menuBtn').innerHTML = icon('menu'); el.undo.innerHTML = icon('undo'); el.redo.innerHTML = icon('redo'); $('#closeBtn').innerHTML = icon('close');
 loadSettings(); renderAll();
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 </script>
