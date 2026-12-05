@@ -1,0 +1,17 @@
+{
+  "name": "Abstract Lab",
+  "short_name": "Abstract Lab",
+  "description": "Turn photos into abstract images with liquify brushes, colour shifts, layers and RGB channels.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#121010",
+  "theme_color": "#1c1817",
+  "lang": "en-GB",
+  "icons": [
+    {"src": "icon-192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "icon-512.png", "sizes": "512x512", "type": "image/png"},
+    {"src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}
